@@ -1,0 +1,422 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create project files
+        run: |
+          mkdir -p app
+          cat > app/build.gradle.kts <<'__END_OF_FILE__'
+          plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
+          android {
+              namespace = "com.newsboyhat.app"
+              compileSdk = 35
+              defaultConfig {
+                  applicationId = "com.newsboyhat.app"
+                  minSdk = 24; targetSdk = 35; versionCode = 1; versionName = "1.0"
+              }
+              buildTypes { release { isMinifyEnabled = false } }
+              compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation("androidx.appcompat:appcompat:1.7.0")
+              implementation("com.google.android.material:material:1.12.0")
+              implementation("androidx.swiperefreshlayout:swiperefreshlayout:1.1.0")
+              implementation("androidx.recyclerview:recyclerview:1.3.2")
+              implementation("io.coil-kt:coil:2.6.0")
+          }
+          __END_OF_FILE__
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'__END_OF_FILE__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <application android:label="Newsboy Hat" android:theme="@style/Theme.App" android:allowBackup="true">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          __END_OF_FILE__
+          mkdir -p app/src/main/java/com/newsboyhat/app
+          cat > app/src/main/java/com/newsboyhat/app/MainActivity.kt <<'__END_OF_FILE__'
+          package com.newsboyhat.app
+
+          import android.annotation.SuppressLint
+          import android.content.Context
+          import android.content.Intent
+          import android.net.ConnectivityManager
+          import android.net.NetworkCapabilities
+          import android.net.Uri
+          import android.os.Bundle
+          import android.text.Html
+          import android.view.*
+          import android.webkit.*
+          import android.widget.*
+          import androidx.activity.OnBackPressedCallback
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.recyclerview.widget.GridLayoutManager
+          import androidx.recyclerview.widget.RecyclerView
+          import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
+          import coil.load
+          import com.google.android.material.bottomnavigation.BottomNavigationView
+          import com.google.android.material.chip.Chip
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.net.HttpURLConnection
+          import java.net.URL
+
+          const val BASE = "https://newsboyhat.com"
+
+          data class Product(val name: String, val price: String, val image: String, val url: String)
+
+          /** Wishlist saved on the device (works offline). */
+          class Store(ctx: Context) {
+              private val sp = ctx.getSharedPreferences("wish", 0)
+              fun all(): MutableList<Product> {
+                  val a = JSONArray(sp.getString("w", "[]"))
+                  return MutableList(a.length()) {
+                      val o = a.getJSONObject(it)
+                      Product(o.getString("n"), o.getString("p"), o.getString("i"), o.getString("u"))
+                  }
+              }
+              fun has(u: String) = all().any { it.url == u }
+              fun toggle(p: Product): Boolean {
+                  val l = all()
+                  val added = l.none { it.url == p.url }
+                  if (added) l.add(p) else l.removeAll { it.url == p.url }
+                  val a = JSONArray()
+                  l.forEach { a.put(JSONObject().put("n", it.name).put("p", it.price).put("i", it.image).put("u", it.url)) }
+                  sp.edit().putString("w", a.toString()).apply()
+                  return added
+              }
+          }
+
+          class PAdapter(val store: Store, val onOpen: (Product) -> Unit, val onHeart: () -> Unit) :
+              RecyclerView.Adapter<PAdapter.VH>() {
+              var items = listOf<Product>()
+              class VH(v: View) : RecyclerView.ViewHolder(v) {
+                  val img: ImageView = v.findViewById(R.id.img)
+                  val name: TextView = v.findViewById(R.id.name)
+                  val price: TextView = v.findViewById(R.id.price)
+                  val heart: ImageButton = v.findViewById(R.id.heart)
+              }
+              override fun onCreateViewHolder(p: ViewGroup, t: Int) =
+                  VH(LayoutInflater.from(p.context).inflate(R.layout.item_product, p, false))
+              override fun getItemCount() = items.size
+              override fun onBindViewHolder(h: VH, i: Int) {
+                  val p = items[i]
+                  if (p.image.isNotEmpty()) h.img.load(p.image) else h.img.setImageDrawable(null)
+                  h.name.text = p.name; h.price.text = p.price
+                  fun icon() = h.heart.setImageResource(
+                      if (store.has(p.url)) android.R.drawable.btn_star_big_on else android.R.drawable.btn_star_big_off)
+                  icon()
+                  h.heart.setOnClickListener { store.toggle(p); icon(); onHeart() }
+                  h.itemView.setOnClickListener { onOpen(p) }
+              }
+          }
+
+          class MainActivity : AppCompatActivity() {
+              private lateinit var store: Store
+              private lateinit var web: WebView
+              private lateinit var nav: BottomNavigationView
+              private lateinit var views: Map<String, View>
+              private lateinit var homeAd: PAdapter
+              private lateinit var wishAd: PAdapter
+              private var tab = "home"
+
+              private fun <T : View> v(id: Int): T = findViewById(id)
+
+              @SuppressLint("SetJavaScriptEnabled")
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  setContentView(R.layout.activity_main)
+                  setSupportActionBar(v(R.id.toolbar))
+                  store = Store(this)
+                  web = v(R.id.web); nav = v(R.id.nav)
+                  views = mapOf("home" to v<View>(R.id.home), "web" to v<View>(R.id.webRefresh),
+                      "wish" to v<View>(R.id.wish), "contact" to v<View>(R.id.contact), "offline" to v<View>(R.id.offline))
+
+                  // Native product grid
+                  homeAd = PAdapter(store, { go(it.url) }, { refreshWish() })
+                  wishAd = PAdapter(store, { go(it.url) }, { refreshWish() })
+                  v<RecyclerView>(R.id.homeList).apply { layoutManager = GridLayoutManager(context, 2); adapter = homeAd }
+                  v<RecyclerView>(R.id.wishList).apply { layoutManager = GridLayoutManager(context, 2); adapter = wishAd }
+                  v<SwipeRefreshLayout>(R.id.homeRefresh).setOnRefreshListener { loadProducts() }
+
+                  // Native category chips
+                  val cats = listOf("Newsboy" to "newsboy-hats", "Gatsby" to "gatsby-hats", "Baker Boy" to "baker-boy-hats",
+                      "Tweed" to "tweed-newsboy-hats", "Leather" to "leather-newsboy-hats", "Cotton" to "cotton-newsboy-hats",
+                      "Vintage" to "vintage-newsboy-hats", "Winter" to "winter-newsboy-hats", "Summer" to "summer-newsboy-hats")
+                  cats.forEach { (n, s) ->
+                      v<LinearLayout>(R.id.chips).addView(Chip(this).apply {
+                          text = n; setOnClickListener { go("$BASE/product-category/$s/") } })
+                  }
+
+                  // WebView (used for product pages, cart and checkout)
+                  web.settings.javaScriptEnabled = true
+                  web.settings.domStorageEnabled = true
+                  CookieManager.getInstance().setAcceptCookie(true)
+                  web.webViewClient = object : WebViewClient() {
+                      override fun shouldOverrideUrlLoading(view: WebView, r: WebResourceRequest): Boolean {
+                          val u = r.url
+                          if (u.scheme == "http" || u.scheme == "https") return false // keep checkout/payment inside app
+                          try { startActivity(Intent(Intent.ACTION_VIEW, u)) } catch (_: Exception) {}
+                          return true
+                      }
+                      override fun onPageFinished(view: WebView, url: String) {
+                          v<SwipeRefreshLayout>(R.id.webRefresh).isRefreshing = false
+                      }
+                      override fun onReceivedError(view: WebView, r: WebResourceRequest, e: WebResourceError) {
+                          if (r.isForMainFrame) show("offline")
+                      }
+                  }
+                  v<SwipeRefreshLayout>(R.id.webRefresh).setOnRefreshListener { web.reload() }
+
+                  nav.setOnItemSelectedListener {
+                      when (it.itemId) {
+                          R.id.t_home -> { show("home"); if (homeAd.items.isEmpty()) loadProducts() }
+                          R.id.t_shop -> go("$BASE/shop/")
+                          R.id.t_cart -> go("$BASE/cart/")
+                          R.id.t_wish -> { refreshWish(); show("wish") }
+                          R.id.t_contact -> show("contact")
+                      }
+                      true
+                  }
+
+                  // Contact screen actions
+                  v<Button>(R.id.bWhats).setOnClickListener { open("https://wa.me/13072435339") }
+                  v<Button>(R.id.bCall).setOnClickListener { open("tel:+13072435339") }
+                  v<Button>(R.id.bTrack).setOnClickListener { go("$BASE/track-your-order/") }
+                  v<Button>(R.id.bForm).setOnClickListener { go("$BASE/contact-us/") }
+                  v<Button>(R.id.bInsta).setOnClickListener { open("https://www.instagram.com/newsboy_hats/") }
+                  v<Button>(R.id.bRetry).setOnClickListener {
+                      if (online()) { show("home"); loadProducts() } else toast("Abhi bhi internet nahi hai")
+                  }
+
+                  onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+                      override fun handleOnBackPressed() {
+                          when {
+                              tab == "web" && web.canGoBack() -> web.goBack()
+                              tab != "home" -> nav.selectedItemId = R.id.t_home
+                              else -> finish()
+                          }
+                      }
+                  })
+
+                  if (online()) loadProducts() else show("offline")
+              }
+
+              private fun online(): Boolean {
+                  val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                  val c = cm.getNetworkCapabilities(cm.activeNetwork)
+                  return c?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+              }
+
+              private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+              private fun open(u: String) = try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(u))) } catch (_: Exception) {}
+
+              private fun show(t: String) {
+                  tab = t
+                  views.forEach { (k, view) -> view.visibility = if (k == t) View.VISIBLE else View.GONE }
+                  invalidateOptionsMenu()
+              }
+
+              private fun go(url: String) {
+                  if (!online()) { show("offline"); return }
+                  show("web"); web.loadUrl(url)
+              }
+
+              private fun refreshWish() {
+                  wishAd.items = store.all(); wishAd.notifyDataSetChanged()
+                  v<View>(R.id.wishEmpty).visibility = if (wishAd.items.isEmpty()) View.VISIBLE else View.GONE
+                  homeAd.notifyDataSetChanged()
+              }
+
+              /** Loads products natively from the WooCommerce Store API. */
+              private fun loadProducts() {
+                  val sr = v<SwipeRefreshLayout>(R.id.homeRefresh)
+                  sr.isRefreshing = true
+                  Thread {
+                      val res = try {
+                          val c = URL("$BASE/wp-json/wc/store/v1/products?per_page=30").openConnection() as HttpURLConnection
+                          c.connectTimeout = 10000; c.readTimeout = 10000
+                          val a = JSONArray(c.inputStream.bufferedReader().readText())
+                          List(a.length()) {
+                              val o = a.getJSONObject(it)
+                              val pr = o.getJSONObject("prices")
+                              val minor = pr.optInt("currency_minor_unit", 2)
+                              val amount = pr.getString("price").toDouble() / Math.pow(10.0, minor.toDouble())
+                              val imgs = o.getJSONArray("images")
+                              Product(Html.fromHtml(o.getString("name"), 0).toString(),
+                                  pr.optString("currency_symbol", "$") + String.format("%.2f", amount),
+                                  if (imgs.length() > 0) imgs.getJSONObject(0).getString("src") else "",
+                                  o.getString("permalink"))
+                          }
+                      } catch (e: Exception) { null }
+                      runOnUiThread {
+                          sr.isRefreshing = false
+                          if (res != null) { homeAd.items = res; homeAd.notifyDataSetChanged() }
+                          else if (!online()) show("offline") else toast("Products load nahi hue, dobara try karein")
+                      }
+                  }.start()
+              }
+
+              override fun onCreateOptionsMenu(m: Menu): Boolean { menuInflater.inflate(R.menu.web_menu, m); return true }
+              override fun onPrepareOptionsMenu(m: Menu): Boolean { m.setGroupVisible(R.id.g_web, tab == "web"); return true }
+              override fun onOptionsItemSelected(i: MenuItem): Boolean {
+                  when (i.itemId) {
+                      R.id.m_save -> {
+                          val added = store.toggle(Product(web.title ?: "Newsboy Hat", "", "", web.url ?: BASE))
+                          toast(if (added) "Wishlist mein save hua" else "Wishlist se hata diya")
+                      }
+                      R.id.m_share -> startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+                          type = "text/plain"; putExtra(Intent.EXTRA_TEXT, "${web.title}\n${web.url}") }, "Share"))
+                  }
+                  return true
+              }
+          }
+          __END_OF_FILE__
+          mkdir -p app/src/main/res/layout
+          cat > app/src/main/res/layout/activity_main.xml <<'__END_OF_FILE__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              xmlns:app="http://schemas.android.com/apk/res-auto"
+              android:layout_width="match_parent" android:layout_height="match_parent" android:orientation="vertical">
+
+              <com.google.android.material.appbar.MaterialToolbar android:id="@+id/toolbar"
+                  android:layout_width="match_parent" android:layout_height="?actionBarSize"
+                  app:title="Newsboy Hat" />
+
+              <FrameLayout android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1">
+
+                  <LinearLayout android:id="@+id/home" android:layout_width="match_parent" android:layout_height="match_parent" android:orientation="vertical">
+                      <HorizontalScrollView android:layout_width="match_parent" android:layout_height="wrap_content" android:scrollbars="none">
+                          <LinearLayout android:id="@+id/chips" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                              android:orientation="horizontal" android:padding="8dp" />
+                      </HorizontalScrollView>
+                      <androidx.swiperefreshlayout.widget.SwipeRefreshLayout android:id="@+id/homeRefresh"
+                          android:layout_width="match_parent" android:layout_height="match_parent">
+                          <androidx.recyclerview.widget.RecyclerView android:id="@+id/homeList"
+                              android:layout_width="match_parent" android:layout_height="match_parent" />
+                      </androidx.swiperefreshlayout.widget.SwipeRefreshLayout>
+                  </LinearLayout>
+
+                  <androidx.swiperefreshlayout.widget.SwipeRefreshLayout android:id="@+id/webRefresh"
+                      android:visibility="gone" android:layout_width="match_parent" android:layout_height="match_parent">
+                      <WebView android:id="@+id/web" android:layout_width="match_parent" android:layout_height="match_parent" />
+                  </androidx.swiperefreshlayout.widget.SwipeRefreshLayout>
+
+                  <LinearLayout android:id="@+id/wish" android:visibility="gone" android:orientation="vertical"
+                      android:layout_width="match_parent" android:layout_height="match_parent">
+                      <TextView android:id="@+id/wishEmpty" android:text="Wishlist khali hai. Kisi hat ke star par tap karein."
+                          android:layout_width="match_parent" android:layout_height="wrap_content" android:padding="24dp" android:gravity="center" />
+                      <androidx.recyclerview.widget.RecyclerView android:id="@+id/wishList"
+                          android:layout_width="match_parent" android:layout_height="match_parent" />
+                  </LinearLayout>
+
+                  <LinearLayout android:id="@+id/contact" android:visibility="gone" android:orientation="vertical"
+                      android:padding="24dp" android:layout_width="match_parent" android:layout_height="match_parent">
+                      <Button android:id="@+id/bWhats" android:text="Chat on WhatsApp" android:layout_width="match_parent" android:layout_height="wrap_content" />
+                      <Button android:id="@+id/bCall" android:text="Call +1 (307) 243-5339" android:layout_width="match_parent" android:layout_height="wrap_content" />
+                      <Button android:id="@+id/bTrack" android:text="Track your order" android:layout_width="match_parent" android:layout_height="wrap_content" />
+                      <Button android:id="@+id/bForm" android:text="Contact form" android:layout_width="match_parent" android:layout_height="wrap_content" />
+                      <Button android:id="@+id/bInsta" android:text="Instagram" android:layout_width="match_parent" android:layout_height="wrap_content" />
+                      <TextView android:text="Mon–Fri, 9:00 AM – 6:00 PM EST" android:gravity="center" android:padding="16dp"
+                          android:layout_width="match_parent" android:layout_height="wrap_content" />
+                  </LinearLayout>
+
+                  <LinearLayout android:id="@+id/offline" android:visibility="gone" android:orientation="vertical" android:gravity="center"
+                      android:layout_width="match_parent" android:layout_height="match_parent">
+                      <TextView android:text="Internet connection nahi hai" android:padding="16dp"
+                          android:layout_width="wrap_content" android:layout_height="wrap_content" />
+                      <Button android:id="@+id/bRetry" android:text="Retry" android:layout_width="wrap_content" android:layout_height="wrap_content" />
+                  </LinearLayout>
+              </FrameLayout>
+
+              <com.google.android.material.bottomnavigation.BottomNavigationView android:id="@+id/nav"
+                  android:layout_width="match_parent" android:layout_height="wrap_content" app:menu="@menu/nav" />
+          </LinearLayout>
+          __END_OF_FILE__
+          mkdir -p app/src/main/res/layout
+          cat > app/src/main/res/layout/item_product.xml <<'__END_OF_FILE__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent" android:layout_height="wrap_content"
+              android:orientation="vertical" android:layout_margin="6dp">
+              <ImageView android:id="@+id/img" android:layout_width="match_parent" android:layout_height="170dp"
+                  android:scaleType="centerCrop" android:contentDescription="Product" />
+              <TextView android:id="@+id/name" android:layout_width="match_parent" android:layout_height="wrap_content"
+                  android:maxLines="2" android:ellipsize="end" android:textStyle="bold" android:paddingTop="4dp" />
+              <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center_vertical">
+                  <TextView android:id="@+id/price" android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content" />
+                  <ImageButton android:id="@+id/heart" android:layout_width="40dp" android:layout_height="40dp"
+                      android:background="@null" android:contentDescription="Wishlist" />
+              </LinearLayout>
+          </LinearLayout>
+          __END_OF_FILE__
+          mkdir -p app/src/main/res/menu
+          cat > app/src/main/res/menu/nav.xml <<'__END_OF_FILE__'
+          <menu xmlns:android="http://schemas.android.com/apk/res/android">
+              <item android:id="@+id/t_home" android:title="Home" android:icon="@android:drawable/ic_menu_view" />
+              <item android:id="@+id/t_shop" android:title="Shop" android:icon="@android:drawable/ic_menu_agenda" />
+              <item android:id="@+id/t_wish" android:title="Wishlist" android:icon="@android:drawable/btn_star_big_on" />
+              <item android:id="@+id/t_cart" android:title="Cart" android:icon="@android:drawable/ic_menu_add" />
+              <item android:id="@+id/t_contact" android:title="Contact" android:icon="@android:drawable/ic_menu_call" />
+          </menu>
+          __END_OF_FILE__
+          mkdir -p app/src/main/res/menu
+          cat > app/src/main/res/menu/web_menu.xml <<'__END_OF_FILE__'
+          <menu xmlns:android="http://schemas.android.com/apk/res/android" xmlns:app="http://schemas.android.com/apk/res-auto">
+              <group android:id="@+id/g_web">
+                  <item android:id="@+id/m_save" android:title="Save" app:showAsAction="ifRoom" />
+                  <item android:id="@+id/m_share" android:title="Share" app:showAsAction="ifRoom" />
+              </group>
+          </menu>
+          __END_OF_FILE__
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/themes.xml <<'__END_OF_FILE__'
+          <resources>
+              <style name="Theme.App" parent="Theme.Material3.DayNight.NoActionBar">
+                  <item name="colorPrimary">#5B3A29</item>
+              </style>
+          </resources>
+          __END_OF_FILE__
+          cat > build.gradle.kts <<'__END_OF_FILE__'
+          plugins {
+              id("com.android.application") version "8.7.3" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.25" apply false
+          }
+          __END_OF_FILE__
+          cat > settings.gradle.kts <<'__END_OF_FILE__'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "NewsboyHat"
+          include(":app")
+          __END_OF_FILE__
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+      - name: Build debug APK
+        run: gradle assembleDebug
+      - name: Build release AAB
+        run: gradle bundleRelease
+      - uses: actions/upload-artifact@v4
+        with:
+          name: newsboyhat-app
+          path: |
+            app/build/outputs/apk/debug/*.apk
+            app/build/outputs/bundle/release/*.aab
